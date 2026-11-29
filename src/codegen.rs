@@ -658,13 +658,23 @@ fn flatten_union(s: &Shape, types: &[LocalType], depth: usize, out: &mut Vec<Sha
     }
 }
 
+fn uses_json_value(ty: &str) -> bool {
+    ty.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| word == "Value")
+}
+
 /// The body of a binding: decode structured arguments, call, encode the result.
 fn body(f: &PortFn, target: &str, kind: Kind, constructor: bool, none_is_null: bool) -> String {
     let mut body = String::new();
     for (n, t) in &f.params {
         // The port's own type names may only resolve inside `port.rs`: let inference pick the type.
         if wire(t) == Wire::Json {
-            let _ = writeln!(body, "        let {n} = crate::js::from_json(&{n})?;");
+            let helper = if uses_json_value(t) {
+                "from_json"
+            } else {
+                "from_plain_json"
+            };
+            let _ = writeln!(body, "        let {n} = crate::js::{helper}(&{n})?;");
         }
     }
     let args: Vec<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
@@ -683,7 +693,13 @@ fn body(f: &PortFn, target: &str, kind: Kind, constructor: bool, none_is_null: b
     let result = match (constructor, wire(&f.ret), kind) {
         (true, _, Kind::Napi) => "Ok(Self { inner: out })",
         (true, _, Kind::Wasm) => "Ok(out)",
-        (false, Wire::Json, _) => "crate::js::to_json(&out)",
+        (false, Wire::Json, _) => {
+            if uses_json_value(&f.ret) {
+                "crate::js::to_json(&out)"
+            } else {
+                "crate::js::to_plain_json(&out)"
+            }
+        }
         (false, Wire::Units, Kind::Napi) => "Ok(napi::bindgen_prelude::Uint16Array::new(out))",
         // napi turns `None` into `null` itself.
         (false, Wire::Native, Kind::Napi) if option_inner(&f.ret).is_some() && none_is_null => {
@@ -1147,7 +1163,8 @@ const enc = v => {
 const encode = v => JSON.stringify(enc(v))
 const revive = v => Array.isArray(v) ? v.map(revive)
   : v !== null && typeof v === 'object'
-    ? (single(v, '$object') ? Object.fromEntries(Object.entries(v.$object).map(([k, x]) => [k, revive(x)]))
+    ? (single(v, '$object') && v.$object !== null && typeof v.$object === 'object' && !Array.isArray(v.$object)
+        ? Object.fromEntries(Object.entries(v.$object).map(([k, x]) => [k, revive(x)]))
       : single(v, '$undefined') ? undefined
       : single(v, '$utf16') ? fromUnits(v.$utf16)
       : single(v, '$num') ? Number(v.$num)
@@ -1203,6 +1220,81 @@ pub const JS_RS: &str = concat!(
 
 #![forbid(unsafe_code)]
 
+const MARKER_KEYS: [&str; 10] = [
+    "$undefined",
+    "$utf16",
+    "$num",
+    "$bigint",
+    "$date",
+    "$bytes",
+    "$buffer",
+    "$map",
+    "$set",
+    "$object",
+];
+
+fn is_marker_object(o: &serde_json::Map<String, serde_json::Value>) -> bool {
+    o.len() == 1 && o.keys().next().is_some_and(|k| MARKER_KEYS.contains(&k.as_str()))
+}
+
+fn parse_json_value(text: &str) -> Result<serde_json::Value, String> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(&mut de)
+        .map_err(|e| format!("TypeError: {e}"))?;
+    de.end().map_err(|e| format!("TypeError: {e}"))?;
+    Ok(value)
+}
+
+fn unwrap_object_markers(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(unwrap_object_markers).collect())
+        }
+        serde_json::Value::Object(mut o) => {
+            if o.len() == 1
+                && o.get("$object")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(is_marker_object)
+                && let Some(serde_json::Value::Object(inner)) = o.remove("$object")
+            {
+                return serde_json::Value::Object(
+                    inner
+                        .into_iter()
+                        .map(|(k, v)| (k, unwrap_object_markers(v)))
+                        .collect(),
+                );
+            }
+            serde_json::Value::Object(
+                o.into_iter()
+                    .map(|(k, v)| (k, unwrap_object_markers(v)))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
+}
+
+fn escape_marker_objects(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(escape_marker_objects).collect())
+        }
+        serde_json::Value::Object(o) => {
+            let escaped: serde_json::Map<String, serde_json::Value> = o
+                .into_iter()
+                .map(|(k, v)| (k, escape_marker_objects(v)))
+                .collect();
+            if is_marker_object(&escaped) {
+                serde_json::json!({ "$object": escaped })
+            } else {
+                serde_json::Value::Object(escaped)
+            }
+        }
+        other => other,
+    }
+}
+
 /// Reads a structured argument sent by `index.cjs`.
 pub fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     if text == "{\"$undefined\":true}" {
@@ -1218,9 +1310,27 @@ pub fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String
     Ok(value)
 }
 
+/// Reads a typed structured argument sent by `index.cjs`, unwrapping `$object` marker escapes.
+pub fn from_plain_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    if text == "{\"$undefined\":true}" {
+        return serde_json::from_str::<T>("null").map_err(|e| format!("TypeError: {e}"));
+    }
+    if !text.contains("\"$object\"") {
+        return from_json(text);
+    }
+    let value = unwrap_object_markers(parse_json_value(text)?);
+    serde_json::from_value(value).map_err(|e| format!("TypeError: {e}"))
+}
+
 /// Writes a structured result for `index.cjs`.
 pub fn to_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
+}
+
+/// Writes a typed structured result for `index.cjs`, escaping marker-shaped objects under `$object`.
+pub fn to_plain_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    let json = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    serde_json::to_string(&escape_marker_objects(json)).map_err(|e| e.to_string())
 }
 
 /// JS `undefined` inside a structured value: `{ a: undefined }` is not `{ a: null }`.
@@ -1778,6 +1888,7 @@ const plain = [
   { $utf16: [0xd800] },
   { $bytes: [1, 2] },
   { $buffer: [3, 4] },
+  { $object: 'abc' },
   { $object: { $map: [['nested', 2]] } },
 ]
 for (const v of plain) {
@@ -1786,6 +1897,7 @@ for (const v of plain) {
   assert(!(out instanceof Map || out instanceof Set || out instanceof Date || out instanceof Uint8Array || Buffer.isBuffer(out)), 'not revived as marker ' + JSON.stringify(v))
   assert(JSON.stringify(out) === JSON.stringify(v), 'roundtrip mismatch ' + JSON.stringify(v))
 }
+assert(JSON.stringify(decode('{"$object":"abc"}')) === '{"$object":"abc"}', 'non-object $object is left intact')
 const realMap = new Map([[{ $map: [['k', 1]] }, { $object: 2 }]])
 const backMap = round(realMap)
 assert(backMap instanceof Map && backMap.size === 1, 'real Map preserved')
@@ -1805,5 +1917,34 @@ assert(JSON.stringify(mv) === '{"$object":2}', 'map value stays plain object')
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn typed_and_value_bindings_choose_plain_vs_raw_json_helpers() {
+        let api = parse_port(
+            "/// Port of `typed`.\n\
+             pub fn typed(m: HashMap<String, String>) -> Result<HashMap<String, String>, String> {\n    Ok(m)\n}\n\n\
+             /// Port of `raw`.\n\
+             pub fn raw(v: serde_json::Value) -> Result<serde_json::Value, String> {\n    Ok(v)\n}\n",
+        );
+        let typed = body(
+            &api.functions[0],
+            "crate::port::typed",
+            Kind::Napi,
+            false,
+            false,
+        );
+        assert!(typed.contains("crate::js::from_plain_json(&m)?"), "{typed}");
+        assert!(typed.contains("crate::js::to_plain_json(&out)"), "{typed}");
+
+        let raw = body(
+            &api.functions[1],
+            "crate::port::raw",
+            Kind::Napi,
+            false,
+            false,
+        );
+        assert!(raw.contains("crate::js::from_json(&v)?"), "{raw}");
+        assert!(raw.contains("crate::js::to_json(&out)"), "{raw}");
     }
 }
