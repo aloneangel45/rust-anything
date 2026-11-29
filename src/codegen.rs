@@ -47,6 +47,8 @@ pub struct PortApi {
     pub structs: Vec<String>,
     /// The structs whose `impl` has a `pub fn rank` (an index that ranks by itself).
     pub ranked: Vec<String>,
+    /// Local or imported names in `port.rs` whose resolved representation carries `serde_json::Value`.
+    pub json_value_types: std::collections::HashSet<String>,
 }
 
 impl PortApi {
@@ -278,6 +280,7 @@ pub fn parse_port(source: &str) -> PortApi {
             })
             .collect(),
         ranked: Vec::new(),
+        json_value_types: parse_json_value_types(source),
     };
     // `impl Name {` ... `}` at column 0: does it define `pub fn rank`?
     for (i, line) in lines.iter().enumerate() {
@@ -619,10 +622,10 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
                     .or_insert_with(|| crate::codegen_tswire::types_for(m, &e.file));
                 none_is_null(Some(&e.returns), types)
             });
-        bind(&mut out, m.kind, f, null);
+        bind(&mut out, api, m.kind, f, null);
     }
     for c in &api.classes {
-        bind_class(&mut out, m.kind, c);
+        bind_class(&mut out, api, m.kind, c);
     }
     out
 }
@@ -658,18 +661,404 @@ fn flatten_union(s: &Shape, types: &[LocalType], depth: usize, out: &mut Vec<Sha
     }
 }
 
-fn uses_json_value(ty: &str) -> bool {
-    ty.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|word| word == "Value")
+fn strip_rust_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&source[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+            }
+            _ => {
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut angle = 0i32;
+    let mut bracket = 0i32;
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'<' => angle += 1,
+            b'>' => {
+                if bytes.get(i.wrapping_sub(1)) != Some(&b'=') {
+                    angle -= 1;
+                }
+            }
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b',' if brace == 0 && paren == 0 && angle == 0 && bracket == 0 => {
+                parts.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn join_use_path(prefix: &str, seg: &str) -> String {
+    let seg = seg.trim().trim_start_matches("::").trim_end_matches("::");
+    if prefix.is_empty() {
+        seg.to_string()
+    } else if seg.is_empty() || seg == "self" {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{seg}")
+    }
+}
+
+fn collect_serde_json_value_imports(prefix: &str, tree: &str, out: &mut Vec<String>) {
+    for item in split_top_level_commas(tree) {
+        if let Some(open) = item.find('{')
+            && let Some(close) = item.rfind('}')
+        {
+            let head = item[..open].trim().trim_end_matches("::");
+            let inner = &item[open + 1..close];
+            let next_prefix = join_use_path(prefix, head);
+            collect_serde_json_value_imports(&next_prefix, inner, out);
+            continue;
+        }
+        let tokens: Vec<&str> = item.split_whitespace().collect();
+        let (path_raw, alias) = match tokens.as_slice() {
+            [path] => (*path, None),
+            [path, "as", alias] => (*path, Some(*alias)),
+            _ => continue,
+        };
+        let normalized = join_use_path(prefix, path_raw);
+        if normalized == "serde_json::Value" {
+            out.push(alias.unwrap_or("Value").to_string());
+        }
+    }
+}
+
+fn strip_item_prefix(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if text.starts_with("#[") {
+            let mut bracket = 0i32;
+            let mut end = None;
+            for (idx, b) in text.bytes().enumerate() {
+                match b {
+                    b'[' => bracket += 1,
+                    b']' => {
+                        bracket -= 1;
+                        if bracket == 0 {
+                            end = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(idx) = end {
+                text = &text[idx..];
+                continue;
+            }
+        }
+        if let Some(rest) = text.strip_prefix("pub") {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with('(')
+                && let Some(close) = trimmed.find(')')
+            {
+                text = &trimmed[close + 1..];
+                continue;
+            }
+            if rest.starts_with(char::is_whitespace) {
+                text = rest;
+                continue;
+            }
+        }
+        return text;
+    }
+}
+
+fn extract_ident(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    let end = text
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    (&text[..end], &text[end..])
+}
+
+fn find_matching_delim(text: &str, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, b) in text.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn skip_generics(mut text: &str) -> &str {
+    text = text.trim_start();
+    if text.starts_with('<')
+        && let Some(end) = find_matching_delim(text, b'<', b'>')
+    {
+        return text[end + 1..].trim_start();
+    }
+    text
+}
+
+fn collect_struct_field_types<'a>(body: &'a str, out: &mut Vec<&'a str>) {
+    for field in split_top_level_commas(body) {
+        if let Some((_, ty)) = field.split_once(':') {
+            out.push(ty.trim());
+        }
+    }
+}
+
+fn split_top_level_items(source: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut start = 0;
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'{' => brace += 1,
+            b'}' => {
+                brace -= 1;
+                if brace == 0
+                    && paren == 0
+                    && !strip_item_prefix(source[start..=i].trim()).starts_with("use ")
+                {
+                    items.push(source[start..=i].trim());
+                    start = i + 1;
+                }
+            }
+            b';' if brace == 0 && paren == 0 => {
+                items.push(source[start..=i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    items
+}
+
+fn parse_json_value_types(source: &str) -> std::collections::HashSet<String> {
+    let clean = strip_rust_comments(source);
+    let mut imported = Vec::new();
+    let mut local_names = std::collections::HashSet::new();
+    let mut local_refs: Vec<(String, Vec<String>)> = Vec::new();
+
+    for item in split_top_level_items(&clean) {
+        let stmt = strip_item_prefix(item);
+        if let Some(rest) = stmt.strip_prefix("use ")
+            && let Some(tree) = rest.trim().strip_suffix(';')
+        {
+            collect_serde_json_value_imports("", tree, &mut imported);
+        } else if let Some(rest) = stmt.strip_prefix("type ") {
+            let (name, tail) = extract_ident(rest);
+            if name.is_empty() {
+                continue;
+            }
+            local_names.insert(name.to_string());
+            let tail = skip_generics(tail);
+            if let Some(rhs) = tail.strip_prefix('=') {
+                let rhs = rhs.trim().trim_end_matches(';').trim();
+                local_refs.push((name.to_string(), vec![rhs.to_string()]));
+            }
+        } else if let Some(rest) = stmt.strip_prefix("struct ") {
+            let (name, tail) = extract_ident(rest);
+            if name.is_empty() {
+                continue;
+            }
+            local_names.insert(name.to_string());
+            let tail = skip_generics(tail);
+            let mut field_tys = Vec::new();
+            if tail.starts_with('{')
+                && let Some(end) = find_matching_delim(tail, b'{', b'}')
+            {
+                let mut tys = Vec::new();
+                collect_struct_field_types(&tail[1..end], &mut tys);
+                field_tys.extend(tys.into_iter().map(str::to_string));
+            } else if tail.starts_with('(')
+                && let Some(end) = find_matching_delim(tail, b'(', b')')
+            {
+                field_tys.push(tail[1..end].to_string());
+            }
+            local_refs.push((name.to_string(), field_tys));
+        } else if let Some(rest) = stmt.strip_prefix("enum ") {
+            let (name, tail) = extract_ident(rest);
+            if name.is_empty() {
+                continue;
+            }
+            local_names.insert(name.to_string());
+            let tail = skip_generics(tail);
+            let mut variant_tys = Vec::new();
+            if tail.starts_with('{')
+                && let Some(end) = find_matching_delim(tail, b'{', b'}')
+            {
+                for variant in split_top_level_commas(&tail[1..end]) {
+                    let (_, vtail) = extract_ident(variant);
+                    let vtail = vtail.trim_start();
+                    if vtail.starts_with('(')
+                        && let Some(vend) = find_matching_delim(vtail, b'(', b')')
+                    {
+                        variant_tys.push(vtail[1..vend].to_string());
+                    } else if vtail.starts_with('{')
+                        && let Some(vend) = find_matching_delim(vtail, b'{', b'}')
+                    {
+                        let mut tys = Vec::new();
+                        collect_struct_field_types(&vtail[1..vend], &mut tys);
+                        variant_tys.extend(tys.into_iter().map(str::to_string));
+                    }
+                }
+            }
+            local_refs.push((name.to_string(), variant_tys));
+        }
+    }
+
+    let mut known: std::collections::HashSet<String> = imported
+        .into_iter()
+        .filter(|name| !local_names.contains(name))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (name, refs) in &local_refs {
+            if !known.contains(name) && refs.iter().any(|r| ty_uses_json_value_with(r, &known)) {
+                known.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    known
+}
+
+fn ty_uses_json_value_with(ty: &str, known: &std::collections::HashSet<String>) -> bool {
+    let mut normalized = ty.to_string();
+    while normalized.contains(" ::") || normalized.contains(":: ") {
+        normalized = normalized.replace(" ::", "::").replace(":: ", "::");
+    }
+    for segment in normalized.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':') {
+        if segment.is_empty() {
+            continue;
+        }
+        let path = segment.trim_start_matches(':');
+        if path == "serde_json::Value" {
+            return true;
+        }
+        if !path.contains(':') && known.contains(path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn uses_json_value(api: &PortApi, ty: &str) -> bool {
+    ty_uses_json_value_with(ty, &api.json_value_types)
 }
 
 /// The body of a binding: decode structured arguments, call, encode the result.
-fn body(f: &PortFn, target: &str, kind: Kind, constructor: bool, none_is_null: bool) -> String {
+fn body(
+    api: &PortApi,
+    f: &PortFn,
+    target: &str,
+    kind: Kind,
+    constructor: bool,
+    none_is_null: bool,
+) -> String {
     let mut body = String::new();
     for (n, t) in &f.params {
         // The port's own type names may only resolve inside `port.rs`: let inference pick the type.
         if wire(t) == Wire::Json {
-            let helper = if uses_json_value(t) {
+            let helper = if uses_json_value(api, t) {
                 "from_json"
             } else {
                 "from_plain_json"
@@ -694,7 +1083,7 @@ fn body(f: &PortFn, target: &str, kind: Kind, constructor: bool, none_is_null: b
         (true, _, Kind::Napi) => "Ok(Self { inner: out })",
         (true, _, Kind::Wasm) => "Ok(out)",
         (false, Wire::Json, _) => {
-            if uses_json_value(&f.ret) {
+            if uses_json_value(api, &f.ret) {
                 "crate::js::to_json(&out)"
             } else {
                 "crate::js::to_plain_json(&out)"
@@ -748,7 +1137,7 @@ fn option_inner(ty: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn bind_class(out: &mut String, kind: Kind, c: &PortClass) {
+fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
     let (name, js) = (&c.rust_name, &c.js_name);
     let snake = snake_case(name);
     let ctor_params = binding_params(&c.constructor).join(", ");
@@ -773,6 +1162,7 @@ fn bind_class(out: &mut String, kind: Kind, c: &PortClass) {
                 out,
                 "        run(move || {{\n{}        }})\n    }}",
                 indent(&body(
+                    api,
                     &c.constructor,
                     &format!("port::{name}::new"),
                     kind,
@@ -805,6 +1195,7 @@ fn bind_class(out: &mut String, kind: Kind, c: &PortClass) {
                     out,
                     "        run(move || {{\n{}        }})\n    }}",
                     indent(&body(
+                        api,
                         m,
                         &format!("inner.{}", m.rust_name),
                         kind,
@@ -821,6 +1212,7 @@ fn bind_class(out: &mut String, kind: Kind, c: &PortClass) {
                 out,
                 "\nfn {snake}_new_inner({ctor_params}) -> Result<port::{name}, String> {{\n{}}}",
                 dedent(&body(
+                    api,
                     &c.constructor,
                     &format!("port::{name}::new"),
                     kind,
@@ -845,6 +1237,7 @@ fn bind_class(out: &mut String, kind: Kind, c: &PortClass) {
                     m.rust_name.trim_start_matches("r#"),
                     binding_ret(m, kind, false),
                     dedent(&body(
+                        api,
                         m,
                         &format!("inner.{}", m.rust_name),
                         kind,
@@ -913,10 +1306,11 @@ fn dedent(text: &str) -> String {
         .collect()
 }
 
-fn bind(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
+fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: bool) {
     let params = binding_params(f).join(", ");
     let ret = binding_ret(f, kind, none_is_null);
     let body = body(
+        api,
         f,
         &format!("port::{}", f.rust_name),
         kind,
@@ -1275,24 +1669,155 @@ fn unwrap_object_markers(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn escape_marker_objects(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(escape_marker_objects).collect())
+fn is_json_marker_key_token(key_token: &str) -> bool {
+    if let Some(inner) = key_token.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !inner.contains('\\')
+    {
+        return MARKER_KEYS.contains(&inner);
+    }
+    serde_json::from_str::<String>(key_token)
+        .ok()
+        .is_some_and(|k| MARKER_KEYS.contains(&k.as_str()))
+}
+
+struct JsonMarkerEscaper<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonMarkerEscaper<'a> {
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
         }
-        serde_json::Value::Object(o) => {
-            let escaped: serde_json::Map<String, serde_json::Value> = o
-                .into_iter()
-                .map(|(k, v)| (k, escape_marker_objects(v)))
-                .collect();
-            if is_marker_object(&escaped) {
-                serde_json::json!({ "$object": escaped })
-            } else {
-                serde_json::Value::Object(escaped)
+    }
+
+    fn scan_string(&mut self) -> &'a str {
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            if b == b'\\' {
+                if self.pos < self.bytes.len() {
+                    self.pos += 1;
+                }
+            } else if b == b'"' {
+                break;
             }
         }
-        other => other,
+        std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("")
     }
+
+    fn write_escaped(&mut self, out: &mut String) {
+        self.skip_ws();
+        match self.bytes.get(self.pos) {
+            Some(b'{') => self.write_object(out),
+            Some(b'[') => self.write_array(out),
+            Some(b'"') => out.push_str(self.scan_string()),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if let Ok(tok) = std::str::from_utf8(&self.bytes[start..self.pos]) {
+                    out.push_str(tok);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn write_array(&mut self, out: &mut String) {
+        self.pos += 1;
+        out.push('[');
+        let mut first = true;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b']') {
+                self.pos += 1;
+                break;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            self.write_escaped(out);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        out.push(']');
+    }
+
+    fn write_object(&mut self, out: &mut String) {
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            out.push_str("{}");
+            return;
+        }
+        let mut entries: Vec<(&'a str, String)> = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                break;
+            }
+            let key = self.scan_string();
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b':') {
+                self.pos += 1;
+            }
+            let mut val = String::new();
+            self.write_escaped(&mut val);
+            entries.push((key, val));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let is_marker = entries.len() == 1 && is_json_marker_key_token(entries[0].0);
+        if is_marker {
+            out.push_str("{\"$object\":");
+        }
+        out.push('{');
+        for (i, (k, v)) in entries.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push(':');
+            out.push_str(&v);
+        }
+        out.push('}');
+        if is_marker {
+            out.push('}');
+        }
+    }
+}
+
+fn escape_json_markers(text: &str) -> String {
+    let mut escaper = JsonMarkerEscaper {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let mut out = String::with_capacity(text.len());
+    escaper.write_escaped(&mut out);
+    out
 }
 
 /// Reads a structured argument sent by `index.cjs`.
@@ -1329,8 +1854,11 @@ pub fn to_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
 
 /// Writes a typed structured result for `index.cjs`, escaping marker-shaped objects under `$object`.
 pub fn to_plain_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    let json = serde_json::to_value(value).map_err(|e| e.to_string())?;
-    serde_json::to_string(&escape_marker_objects(json)).map_err(|e| e.to_string())
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    if !text.contains("\"$") && !text.contains("\\u0024") {
+        return Ok(text);
+    }
+    Ok(escape_json_markers(&text))
 }
 
 /// JS `undefined` inside a structured value: `{ a: undefined }` is not `{ a: null }`.
@@ -1660,13 +2188,13 @@ mod tests {
 
     #[test]
     fn binds_an_option_by_the_source_return_type() {
-        let f = &parse_port(
+        let api = parse_port(
             "/// Port of `refusal`.\npub fn refusal(raw: String) -> Result<Option<String>, String> {\n    Ok(None)\n}\n",
-        )
-        .functions[0];
+        );
+        let f = &api.functions[0];
         let (mut null, mut undefined) = (String::new(), String::new());
-        bind(&mut null, Kind::Napi, f, true);
-        bind(&mut undefined, Kind::Napi, f, false);
+        bind(&mut null, &api, Kind::Napi, f, true);
+        bind(&mut undefined, &api, Kind::Napi, f, false);
         assert!(null.contains("-> napi::Result<Option<String>>"), "{null}");
         assert!(!null.contains("Either"), "{null}");
         assert!(undefined.contains("Either<String, ()>"), "{undefined}");
@@ -1928,6 +2456,7 @@ assert(JSON.stringify(mv) === '{"$object":2}', 'map value stays plain object')
              pub fn raw(v: serde_json::Value) -> Result<serde_json::Value, String> {\n    Ok(v)\n}\n",
         );
         let typed = body(
+            &api,
             &api.functions[0],
             "crate::port::typed",
             Kind::Napi,
@@ -1938,6 +2467,7 @@ assert(JSON.stringify(mv) === '{"$object":2}', 'map value stays plain object')
         assert!(typed.contains("crate::js::to_plain_json(&out)"), "{typed}");
 
         let raw = body(
+            &api,
             &api.functions[1],
             "crate::port::raw",
             Kind::Napi,
@@ -1946,5 +2476,88 @@ assert(JSON.stringify(mv) === '{"$object":2}', 'map value stays plain object')
         );
         assert!(raw.contains("crate::js::from_json(&v)?"), "{raw}");
         assert!(raw.contains("crate::js::to_json(&out)"), "{raw}");
+    }
+
+    #[test]
+    fn type_identity_resolves_aliases_and_distinguishes_local_value_structs() {
+        let alias_api = parse_port(
+            "pub type Payload = serde_json::Value;\n\
+             pub struct Envelope {\n\
+                 pub payload: Option<Payload>,\n\
+             }\n\
+             /// Port of `echoPayload`.\n\
+             pub fn echo_payload(p: Payload) -> Envelope {\n\
+                 Envelope { payload: Some(p) }\n\
+             }\n",
+        );
+        let alias_body = body(
+            &alias_api,
+            &alias_api.functions[0],
+            "crate::port::echo_payload",
+            Kind::Napi,
+            false,
+            false,
+        );
+        assert!(
+            alias_body.contains("crate::js::from_json(&p)?"),
+            "{alias_body}"
+        );
+        assert!(
+            alias_body.contains("crate::js::to_json(&out)"),
+            "{alias_body}"
+        );
+
+        let local_value_api = parse_port(
+            "pub struct Value {\n\
+                 pub count: i32,\n\
+             }\n\
+             /// Port of `localValue`.\n\
+             pub fn local_value(v: Value) -> Value {\n\
+                 v\n\
+             }\n",
+        );
+        let local_body = body(
+            &local_value_api,
+            &local_value_api.functions[0],
+            "crate::port::local_value",
+            Kind::Napi,
+            false,
+            false,
+        );
+        assert!(
+            local_body.contains("crate::js::from_plain_json(&v)?"),
+            "{local_body}"
+        );
+        assert!(
+            local_body.contains("crate::js::to_plain_json(&out)"),
+            "{local_body}"
+        );
+
+        let imported_api = parse_port(
+            "use serde_json::{Map, Value as JsonVal};\n\
+             pub struct Holder {\n\
+                 pub raw: JsonVal,\n\
+             }\n\
+             /// Port of `rawImported`.\n\
+             pub fn raw_imported(h: Holder) -> JsonVal {\n\
+                 h.raw\n\
+             }\n",
+        );
+        let imported_body = body(
+            &imported_api,
+            &imported_api.functions[0],
+            "crate::port::raw_imported",
+            Kind::Napi,
+            false,
+            false,
+        );
+        assert!(
+            imported_body.contains("crate::js::from_json(&h)?"),
+            "{imported_body}"
+        );
+        assert!(
+            imported_body.contains("crate::js::to_json(&out)"),
+            "{imported_body}"
+        );
     }
 }
