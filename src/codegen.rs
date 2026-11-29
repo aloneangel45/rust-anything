@@ -1122,25 +1122,33 @@ const CODEC_CJS: &str = r#"
 // Structured values cross as JSON text. JSON has no `undefined`, NaN, -0, bigint, Date, Map, Set
 // or bytes, and Rust strings no lone surrogates: those travel as one-key marker objects
 // (`{"$undefined": true}`, `{"$num": "NaN"}`, `{"$map": [[k, v]]}`, `{"$bytes": [...]}`, ...),
-// the same markers recordings use.
-const replacer = function (k, v) {
-  const raw = this[k]
-  if (raw instanceof Date) return { $date: Number.isNaN(raw.getTime()) ? 'Invalid' : raw.toISOString() }
-  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(raw)) return { $buffer: Array.from(raw) }
-  if (raw instanceof Uint8Array) return { $bytes: Array.from(raw) }
-  if (raw instanceof Map) return { $map: [...raw] }
-  if (raw instanceof Set) return { $set: [...raw] }
-  return v === undefined ? { $undefined: true }
-    : typeof v === 'bigint' ? { $bigint: String(v) }
-    : typeof v === 'number' ? (Number.isFinite(v) && !Object.is(v, -0) ? v : { $num: Object.is(v, -0) ? '-0' : String(v) })
-    : typeof v === 'string' && !v.isWellFormed() ? { $utf16: Array.from({ length: v.length }, (_, i) => v.charCodeAt(i)) }
-    : v
-}
-const encode = v => JSON.stringify(v, replacer)
+// the same markers recordings use. Plain marker-shaped objects are escaped under `$object`.
+const MARKERS = ['$undefined', '$utf16', '$num', '$bigint', '$date', '$bytes', '$buffer', '$map', '$set', '$object']
 const single = (v, key) => Object.keys(v).length === 1 && key in v
+const looksLikeMarker = v => {
+  const keys = Object.keys(v)
+  return keys.length === 1 && MARKERS.includes(keys[0])
+}
+const enc = v => {
+  if (v === undefined) return { $undefined: true }
+  if (typeof v === 'bigint') return { $bigint: String(v) }
+  if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? v : { $num: Object.is(v, -0) ? '-0' : String(v) }
+  if (typeof v === 'string' && !v.isWellFormed()) return { $utf16: Array.from({ length: v.length }, (_, i) => v.charCodeAt(i)) }
+  if (v === null || typeof v !== 'object') return v
+  if (Array.isArray(v)) return v.map(enc)
+  if (v instanceof Date) return { $date: Number.isNaN(v.getTime()) ? 'Invalid' : v.toISOString() }
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(v)) return { $buffer: Array.from(v) }
+  if (v instanceof Uint8Array) return { $bytes: Array.from(v) }
+  if (v instanceof Map) return { $map: [...v].map(([k, x]) => [enc(k), enc(x)]) }
+  if (v instanceof Set) return { $set: [...v].map(enc) }
+  const plain = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)]))
+  return looksLikeMarker(plain) ? { $object: plain } : plain
+}
+const encode = v => JSON.stringify(enc(v))
 const revive = v => Array.isArray(v) ? v.map(revive)
   : v !== null && typeof v === 'object'
-    ? (single(v, '$undefined') ? undefined
+    ? (single(v, '$object') ? Object.fromEntries(Object.entries(v.$object).map(([k, x]) => [k, revive(x)]))
+      : single(v, '$undefined') ? undefined
       : single(v, '$utf16') ? fromUnits(v.$utf16)
       : single(v, '$num') ? Number(v.$num)
       : single(v, '$bigint') ? BigInt(v.$bigint)
@@ -1751,5 +1759,51 @@ mod tests {
         let text = "fn f() {\n    1\n}\n";
         assert_eq!(dedent(&indent(text)), text);
         assert_eq!(dedent(&indent("a\nb\n")), "a\nb\n");
+    }
+
+    #[test]
+    fn the_cjs_codec_keeps_marker_shaped_data() {
+        let script = format!(
+            "{CODEC_CJS}\n{}",
+            r#"
+const assert = (ok, what) => { if (!ok) { console.error(what); process.exit(1) } }
+const round = v => decode(encode(v))
+const plain = [
+  { $map: [['a', 1]] },
+  { $set: [1, 2] },
+  { $date: '2024-01-01T00:00:00.000Z' },
+  { $undefined: true },
+  { $num: '-0' },
+  { $bigint: '7' },
+  { $utf16: [0xd800] },
+  { $bytes: [1, 2] },
+  { $buffer: [3, 4] },
+  { $object: { $map: [['nested', 2]] } },
+]
+for (const v of plain) {
+  const out = round(v)
+  assert(out !== null && typeof out === 'object', 'plain object ' + JSON.stringify(v))
+  assert(!(out instanceof Map || out instanceof Set || out instanceof Date || out instanceof Uint8Array || Buffer.isBuffer(out)), 'not revived as marker ' + JSON.stringify(v))
+  assert(JSON.stringify(out) === JSON.stringify(v), 'roundtrip mismatch ' + JSON.stringify(v))
+}
+const realMap = new Map([[{ $map: [['k', 1]] }, { $object: 2 }]])
+const backMap = round(realMap)
+assert(backMap instanceof Map && backMap.size === 1, 'real Map preserved')
+const [[mk, mv]] = [...backMap.entries()]
+assert(!(mk instanceof Map) && JSON.stringify(mk) === '{"$map":[["k",1]]}', 'map key stays plain object')
+assert(JSON.stringify(mv) === '{"$object":2}', 'map value stays plain object')
+"#
+        );
+        let Ok(out) = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
