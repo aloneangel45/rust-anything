@@ -1165,23 +1165,24 @@ const looksLikeMarker = v => {
   const keys = Object.keys(v)
   return keys.length === 1 && MARKERS.includes(keys[0])
 }
-const enc = v => {
+const enc = (v, key = '', skipToJson = false) => {
   if (v === undefined) return { $undefined: true }
   if (typeof v === 'bigint') return { $bigint: String(v) }
   if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? v : { $num: Object.is(v, -0) ? '-0' : String(v) }
   if (typeof v === 'string' && !v.isWellFormed()) return { $utf16: Array.from({ length: v.length }, (_, i) => v.charCodeAt(i)) }
   if (v === null || typeof v !== 'object') return v
-  if (Array.isArray(v)) return v.map(enc)
+  if (Array.isArray(v)) return v.map((x, i) => enc(x, String(i)))
   if (v instanceof Date) return { $date: Number.isNaN(v.getTime()) ? 'Invalid' : v.toISOString() }
   if (typeof Buffer !== 'undefined' && Buffer.isBuffer(v)) return { $buffer: Array.from(v) }
   if (v instanceof Uint8Array) return { $bytes: Array.from(v) }
   if (v instanceof Map) return { $map: [...v].map(([k, x]) => [enc(k), enc(x)]) }
-  if (v instanceof Set) return { $set: [...v].map(enc) }
-  if (typeof v.toJSON === 'function') {
-    const json = v.toJSON()
-    if (json !== v) return enc(json)
-  }
-  const plain = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)]))
+  if (v instanceof Set) return { $set: [...v].map(x => enc(x)) }
+  if (!skipToJson && typeof v.toJSON === 'function') return enc(v.toJSON(key), key, true)
+  const plain = Object.fromEntries(
+    Object.entries(v)
+      .filter(([, x]) => typeof x !== 'function')
+      .map(([k, x]) => [k, enc(x, k)])
+  )
   return looksLikeMarker(plain) ? { $object: plain } : plain
 }
 const encode = v => JSON.stringify(enc(v))
@@ -2063,6 +2064,12 @@ assert(JSON.stringify(mv) === '{"$object":2}', 'map value stays plain object')
 assert(round(new URL('https://example.com/a')) === 'https://example.com/a', 'toJSON is called before object walk')
 const withToJson = round({ toJSON() { return { $map: [['k', 1]] } } })
 assert(!(withToJson instanceof Map) && JSON.stringify(withToJson) === '{"$map":[["k",1]]}', 'toJSON marker output stays plain')
+const keyedToJson = round({ item: [{ toJSON(k) { return k } }] })
+assert(keyedToJson.item[0] === '0', 'toJSON receives array index key')
+const namedToJson = round({ field: { toJSON(k) { return k } } })
+assert(namedToJson.field === 'field', 'toJSON receives object property key')
+const nonReentrant = round({ toJSON() { return { toJSON() { throw new Error('nested root toJSON invoked') }, ok: 1 } } })
+assert(JSON.stringify(nonReentrant) === '{"ok":1}', 'toJSON replacement is not re-projected at the root')
 const dt = new Date('2024-01-01T00:00:00.000Z')
 assert(round(dt) instanceof Date && round(dt).toISOString() === dt.toISOString(), 'Date skips string toJSON and stays Date')
 assert(Buffer.isBuffer(round(Buffer.from('hi'))) && round(Buffer.from('hi')).toString() === 'hi', 'Buffer skips Buffer.prototype.toJSON')

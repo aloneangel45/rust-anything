@@ -738,7 +738,11 @@ fn function_fn(path: &str, node: Node, source: &str) -> Option<ExportedFn> {
             syntax::walk(attribute, |n| {
                 if found.is_none() && n.kind() == "type_literal" {
                     let t = text(n, source).trim();
-                    found = Some(t.trim_start_matches('[').trim_end_matches(']').to_string());
+                    let inner = t
+                        .strip_prefix('[')
+                        .and_then(|r| r.strip_suffix(']'))
+                        .unwrap_or(t);
+                    found = Some(inner.to_string());
                 }
             });
             if let Some(t) = found.and_then(|t| ps_to_ts(&t)) {
@@ -850,6 +854,10 @@ fn function_fn(path: &str, node: Node, source: &str) -> Option<ExportedFn> {
     }
     if dynamic {
         blocker.get_or_insert_with(|| "reads `$PSCmdlet` or `$args`".into());
+    }
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Powershell, &names, text(node, source));
     }
     let prototype = match block {
         Some(_) if declared => Some(format!("param({})", list.map_or("", |l| text(l, source)))),

@@ -9,17 +9,29 @@ const MAX_DEPTH: usize = 16;
 
 /// Parse a raw SMTP DATA payload into a stable, mailer-independent view:
 /// canonical decoded headers (`From`, `To`, `Cc`, `Subject`) followed by each
-/// leaf MIME part (`part <type>` + decoded body, or `attachment <name> (<type>, <size> bytes, sha256:<hex>)`).
+/// leaf MIME part (`part <type>` + decoded body, or `attachment <name> (<type>, <size>, sha256:<hex>)`, with the size
+/// counted like every other count: `1 byte`, `8 bytes`).
 pub fn format_email(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     let (headers, body) = split_headers_body(&normalized);
     let mut out = String::new();
 
+    // What a reader sees or a reply goes by. `Date`, `Message-ID` and the mailer's own
+    // `X-Mailer` differ on every send, so they are left out.
     for (key, label) in [
         ("from", "From"),
+        ("sender", "Sender"),
         ("to", "To"),
         ("cc", "Cc"),
+        ("reply-to", "Reply-To"),
         ("subject", "Subject"),
+        ("in-reply-to", "In-Reply-To"),
+        ("references", "References"),
+        ("list-unsubscribe", "List-Unsubscribe"),
+        ("list-id", "List-Id"),
+        ("x-priority", "X-Priority"),
+        ("importance", "Importance"),
+        ("priority", "Priority"),
     ] {
         let values: Vec<String> = headers
             .iter()
@@ -55,8 +67,8 @@ pub fn format_email(raw: &str) -> String {
                 bytes,
             } => {
                 out.push_str(&format!(
-                    "attachment {filename} ({media_type}, {} bytes, sha256:{})\n",
-                    bytes.len(),
+                    "attachment {filename} ({media_type}, {}, sha256:{})\n",
+                    crate::report::count(bytes.len(), "byte"),
                     sha256_hex(&bytes),
                 ));
             }
@@ -525,9 +537,22 @@ fn decode_charset(bytes: &[u8], charset: &str) -> String {
         "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1"
     ) {
         bytes.iter().map(|&b| b as char).collect()
+    } else if matches!(cs.as_str(), "utf-8" | "utf8" | "us-ascii" | "ascii") {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => undecoded(bytes, "utf-8"),
+        }
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        // A charset this parser has no table for (windows-1251, ISO-8859-2, Shift_JIS...): the
+        // bytes themselves, so two different texts never read as the same one.
+        undecoded(bytes, &cs)
     }
+}
+
+/// Bytes that could not be turned into text, as hex with the charset they were declared in.
+fn undecoded(bytes: &[u8], charset: &str) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("[{charset} bytes: {hex}]")
 }
 
 /// FIPS 180-4 SHA-256 hex digest (zero dependencies, safe Rust).
@@ -605,6 +630,30 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attachment_of_one_byte_reads_one_byte() {
+        // A single-byte attachment used to read "1 bytes" in the recorded mail.
+        let mail = "From: a@b.test\r\n\
+             To: c@d.test\r\n\
+             Subject: one\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=b1\r\n\
+             \r\n\
+             --b1\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"one.bin\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             /w==\r\n\
+             --b1--\r\n";
+        let out = format_email(mail);
+        assert!(
+            out.contains("attachment one.bin (application/octet-stream, 1 byte, sha256:"),
+            "{out}"
+        );
+        assert!(!out.contains("1 bytes"), "{out}");
+    }
 
     #[test]
     fn sha256_matches_standard_vectors() {

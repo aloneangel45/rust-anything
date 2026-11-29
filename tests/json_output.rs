@@ -49,6 +49,12 @@ fn bridged(name: &str) -> (PathBuf, PathBuf) {
         allocator: Default::default(),
     })
     .unwrap();
+    // A stand-in for the built module: `enable` loads it before it edits a file.
+    std::fs::write(
+        crate_dir.join("index.cjs"),
+        "exports.rangeOf = () => 0\nexports.words = () => 0\nexports.count = () => 0\n",
+    )
+    .unwrap();
     (repo, crate_dir)
 }
 
@@ -90,7 +96,7 @@ fn version_json_lists_the_schema_of_every_output() {
     assert_eq!(v["name"], "rust-anything");
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     for command in [
-        "map", "gate", "diff", "report", "enable", "disable", "error",
+        "map", "gate", "diff", "report", "enable", "disable", "selftest", "error",
     ] {
         assert_eq!(v["schemas"][command], format!("rust-anything/{command}@1"));
     }

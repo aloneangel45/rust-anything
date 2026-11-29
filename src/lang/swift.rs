@@ -283,7 +283,7 @@ pub fn scan(source: &str) -> FileFacts {
             let op = node
                 .child_by_field_name("op")
                 .map_or("", |o| text(o, source));
-            if matches!(op, "*" | "/" | "%") {
+            if matches!(op, "+" | "-" | "*" | "/" | "%") {
                 add(&mut facts, Risk::SwiftTraps, node);
             }
         }
@@ -735,6 +735,10 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
     } else {
         declared
     };
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Swift, &names, text(function, source));
+    }
     Some(ExportedFn {
         name: sig.name.clone(),
         file: path.to_string(),
