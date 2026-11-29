@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `bridge` JS codec (`index.cjs` / `js.rs`): escape plain marker-shaped objects (`{ $map: ... }`, `{ $set: ... }`, `{ $date: ... }`, `{ $object: ... }`, etc.) under `$object` so they do not revive as special JS types, select `from_plain_json`/`to_plain_json` unless `port.rs` mentions `serde_json` or `Value`, and invoke `.toJSON()` during encoding just as `JSON.stringify` does (#1074).
+
 - New apps in Rust, spec first (CLIs). `rust-anything new <dir>` starts a binary crate with
   `spec/`: SPEC.md (what the app does, what it does not, open questions), RULES.md and
   `spec/cases/`, trycmd cases in the format `app record` writes. The user approves the cases with
